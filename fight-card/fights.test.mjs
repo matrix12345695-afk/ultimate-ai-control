@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   parseUfc, parseUfcCalendar, parseBoxing, parseBout, pickEvents, formatCard, buildFightCard, makeWriter,
-  weightRu, roundsRu, daysUntil, boxingFromJson, makeBoxingFinder, countdown, whenTashkent, tashkentHint, extractJson, htmlToLines, UFC_URL, BOXING_URL,
+  weightRu, roundsRu, daysUntil, boxingFromJson, makeBoxingFinder, flagOf, fightPhotos, sendFightCard, countdown, whenTashkent, tashkentHint, extractJson, htmlToLines, UFC_URL, BOXING_URL,
 } from "./fights.mjs";
 
 const NOW = Date.parse("2026-12-26T04:00:00Z"); // 09:00 in Tashkent, the morning the card goes out
@@ -11,8 +11,8 @@ const comp = (date, weight, rounds, [a, ar], [b, br], extra = {}) => ({
   date, type: { id: "1", abbreviation: weight }, format: { regulation: { periods: rounds } },
   venue: { fullName: "American Airlines Center", address: { city: "Dallas", state: "TX", country: "USA" } },
   competitors: [
-    { order: 1, athlete: { displayName: a, flag: { alt: "USA" } }, records: [{ name: "overall", type: "total", summary: ar }] },
-    { order: 2, athlete: { displayName: b }, records: [{ summary: br }] },
+    { order: 1, athlete: { id: String(1000 + a.length), displayName: a, flag: { alt: "USA" } }, records: [{ name: "overall", type: "total", summary: ar }] },
+    { order: 2, athlete: { id: String(2000 + b.length), displayName: b, headshot: { href: `https://img.test/${b.replace(/ /g, "_")}.png` } }, records: [{ summary: br }] },
   ],
   broadcasts: [{ market: "national", names: ["Paramount+"] }],
   ...extra,
@@ -156,10 +156,10 @@ test("the message: facts by code, the writer's lines on top, nothing invented", 
   const text = formatCard(p, NOW, { intro: "Январь стартует жарко.", notes: { "ufc:UFC Fight Night: Rodriguez vs. Garcia": "Яир возвращается." } });
   assert.match(text, /^🥊 Бои на горизонте · сб 26 дек/);
   assert.match(text, /Январь стартует жарко\./);
-  assert.match(text, /⭐️ Главный бой: Yair Rodriguez \(21-5-0\) — Steve Garcia \(19-6-0\) — полулёгкий вес, 5 раундов/);
+  assert.match(text, /⭐️ Главный бой: 🇺🇸 Yair Rodriguez \(21-5-0\) 🆚 Steve Garcia \(19-6-0\) — полулёгкий вес, 5 раундов/);
   assert.match(text, /Основной кард: вс 17 янв, 06:00 по Ташкенту \(прелимы с 03:00\)/);
   assert.match(text, /💬 Яир возвращается\./);
-  assert.match(text, /Amanda Serrano — Skye Falzon — женщины, полулёгкий вес, 12 раундов 🏆 титул WBA, WBO/);
+  assert.match(text, /Amanda Serrano 🆚 Skye Falzon — женщины, полулёгкий вес, 12 раундов 🏆 титул WBA, WBO/);
   assert.match(text, /по Ташкенту утро следующего дня/);
   assert.match(text, /📅 Дальше в календаре:/);
   assert.ok(text.length < 4000, "fits one Telegram message");
@@ -229,7 +229,7 @@ test("writer: keeps only notes for known events, survives a pause and junk", asy
 const WAF_PAGE = `<!DOCTYPE html><html><head><script>window.awsWafCookieDomainList = [];</script><script src="https://x.token.awswaf.com/challenge.js"></script></head><body><div id="challenge-container"></div></body></html>`;
 const FOUND = { events: [
   { date: "2027-01-09", place: "San Juan, Puerto Rico", tv: ["DAZN"], source: "boxingscene.com", bouts: [
-    { a: "Amanda Serrano", a_record: "50-4-1", b: "Skye Falzon", b_record: "12-2", weight: "featherweight", rounds: 12, title: "WBA, WBO" },
+    { a: "Amanda Serrano", a_record: "50-4-1", a_country: "Puerto Rico", b: "Skye Falzon", b_record: "12-2", b_country: "Australia", weight: "featherweight", rounds: 12, title: "WBA, WBO" },
     { a: "Oscar Collazo", a_record: "", b: "Joey Canoy", b_record: "", weight: "strawweight", rounds: 12, title: "WBA" },
   ] },
   { date: "2026-12-01", place: "Old", bouts: [{ a: "X", b: "Y" }] },
@@ -255,7 +255,7 @@ test("buildFightCard: ESPN's bot check on the boxing page falls back to the sear
   const fetchFn = fakeFetch([[UFC_URL, UFC_JSON], [BOXING_URL, WAF_PAGE]]);
   const { text, errors } = await buildFightCard({ fetchFn, now: NOW, boxingFinder: async () => boxingFromJson(FOUND, NOW) });
   assert.deepEqual(errors, []);
-  assert.match(text, /Amanda Serrano \(50-4-1\) — Skye Falzon \(12-2\) — полулёгкий вес, 12 раундов 🏆 титул WBA, WBO/);
+  assert.match(text, /🇵🇷 Amanda Serrano \(50-4-1\) 🆚 🇦🇺 Skye Falzon \(12-2\) — полулёгкий вес, 12 раундов 🏆 титул WBA, WBO/);
   assert.match(text, /🔎 по данным boxingscene\.com/);
   assert.match(text, /Бокс найден поиском/);
   assert.match(text, /Yair Rodriguez/);
@@ -285,4 +285,59 @@ test("the writer from the bot carries the boxing finder, which reads Claude's JS
   assert.equal(seen[0].tools[0].max_uses, 5);
   const junk = { messages: { create: async () => ({ stop_reason: "end_turn", content: [{ type: "text", text: "нет данных" }] }) } };
   assert.deepEqual(await makeBoxingFinder(junk, "m")(NOW, ""), []);
+});
+
+test("flags: known countries, the UK nations, nothing for unknown ones", () => {
+  assert.equal(flagOf("Mexico"), "🇲🇽");
+  assert.equal(flagOf("USA"), "🇺🇸");
+  assert.equal(flagOf("Uzbekistan"), "🇺🇿");
+  assert.equal([...flagOf("England")][0], "🏴");
+  assert.equal(flagOf("Atlantis"), "");
+  assert.equal(flagOf(), "");
+});
+
+test("photos: ESPN headshot from the id or the feed, main and co-main pairs, caption says who fights whom", () => {
+  const [e] = parseUfc(UFC_JSON);
+  assert.match(e.bouts[0].a.photo, /^https:\/\/a\.espncdn\.com\/i\/headshots\/mma\/players\/full\/\d+\.png$/);
+  assert.equal(e.bouts[0].b.photo, "https://img.test/Steve_Garcia.png");
+  const p = fightPhotos({ detailed: [e] });
+  assert.equal(p.pairs.length, 2);
+  assert.match(p.caption, /⭐️ Yair Rodriguez 🆚 Steve Garcia/);
+  assert.match(p.caption, /• Roberto Soldić 🆚 Daniel Rodriguez/);
+  assert.match(p.caption, /вс 17 янв, 06:00 по Ташкенту/);
+  assert.equal(fightPhotos({ detailed: [] }), null);
+});
+
+const fakeApi = () => {
+  const calls = [];
+  return { calls, sendMediaGroup: async (chat, media) => { calls.push(["album", chat, media]); }, sendMessage: async (chat, text, extra) => { calls.push(["text", chat, text, extra]); } };
+};
+const imgFetch = (bad = []) => async (url) => ({ ok: !bad.some((b) => url.includes(b)), headers: { get: () => "image/png" } });
+
+test("sendFightCard: album of both fighters first, then the card with the keyboard", async () => {
+  const card = await buildFightCard({ fetchFn: fakeFetch([[UFC_URL, UFC_JSON], [BOXING_URL, BOXING_HTML]]), now: NOW });
+  const api = fakeApi();
+  await sendFightCard(api, 42, card, { reply_markup: "MENU" }, imgFetch());
+  assert.equal(api.calls[0][0], "album");
+  assert.equal(api.calls[0][2].length, 4);
+  assert.match(api.calls[0][2][0].caption, /Yair Rodriguez 🆚 Steve Garcia/);
+  assert.equal(api.calls[0][2][1].caption, undefined);
+  assert.equal(api.calls[1][0], "text");
+  assert.equal(api.calls[1][3].reply_markup, "MENU");
+});
+
+test("sendFightCard: a pair with a dead photo is left out; no photos at all sends just the text", async () => {
+  const card = await buildFightCard({ fetchFn: fakeFetch([[UFC_URL, UFC_JSON], [BOXING_URL, BOXING_HTML]]), now: NOW });
+  const api = fakeApi();
+  await sendFightCard(api, 42, card, {}, imgFetch(["Daniel_Rodriguez"]));
+  assert.equal(api.calls[0][2].length, 2);
+  assert.doesNotMatch(api.calls[0][2][0].caption, /Soldić/);
+  const api2 = fakeApi();
+  await sendFightCard(api2, 42, card, {}, imgFetch(["espncdn", "img.test"]));
+  assert.deepEqual(api2.calls.map((c) => c[0]), ["text"]);
+  const api3 = { ...fakeApi(), sendMediaGroup: async () => { throw new Error("Bad Request"); } };
+  api3.calls = [];
+  api3.sendMessage = async (chat, text) => { api3.calls.push(text); };
+  await sendFightCard(api3, 42, card, {}, imgFetch());
+  assert.equal(api3.calls.length, 1, "a rejected album never stops the text");
 });

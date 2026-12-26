@@ -61,14 +61,43 @@ export function countdown(n) {
   return `через ${n} ${w}`;
 }
 
+// ---------------------------------------------------------------- Flags
+
+const ISO2 = {
+  "usa": "US", "united states": "US", "mexico": "MX", "brazil": "BR", "canada": "CA", "russia": "RU", "ukraine": "UA",
+  "kazakhstan": "KZ", "uzbekistan": "UZ", "kyrgyzstan": "KG", "tajikistan": "TJ", "georgia": "GE", "armenia": "AM",
+  "azerbaijan": "AZ", "dagestan": "RU", "chechnya": "RU", "poland": "PL", "germany": "DE", "france": "FR", "spain": "ES",
+  "italy": "IT", "netherlands": "NL", "belgium": "BE", "sweden": "SE", "norway": "NO", "denmark": "DK", "ireland": "IE",
+  "australia": "AU", "new zealand": "NZ", "japan": "JP", "china": "CN", "south korea": "KR", "korea": "KR",
+  "philippines": "PH", "thailand": "TH", "mongolia": "MN", "nigeria": "NG", "cameroon": "CM", "ghana": "GH",
+  "south africa": "ZA", "argentina": "AR", "chile": "CL", "peru": "PE", "colombia": "CO", "venezuela": "VE", "cuba": "CU",
+  "puerto rico": "PR", "dominican republic": "DO", "panama": "PA", "nicaragua": "NI", "ecuador": "EC", "turkey": "TR",
+  "iran": "IR", "israel": "IL", "serbia": "RS", "croatia": "HR", "bosnia and herzegovina": "BA", "czech republic": "CZ",
+  "czechia": "CZ", "austria": "AT", "switzerland": "CH", "portugal": "PT", "lithuania": "LT", "latvia": "LV",
+  "moldova": "MD", "belarus": "BY", "united kingdom": "GB", "great britain": "GB", "uk": "GB",
+};
+const UK_PARTS = { "england": "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}", "scotland": "🏴\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}", "wales": "🏴\u{E0067}\u{E0062}\u{E0077}\u{E006C}\u{E0073}\u{E007F}" };
+/** "Mexico" -> 🇲🇽; unknown countries get no flag rather than a wrong one. */
+export function flagOf(country = "") {
+  const c = String(country).toLowerCase().trim();
+  if (UK_PARTS[c]) return UK_PARTS[c];
+  const iso = ISO2[c];
+  return iso ? String.fromCodePoint(...[...iso].map((ch) => 0x1F1E6 + ch.charCodeAt(0) - 65)) : "";
+}
+
 // ---------------------------------------------------------------- UFC (ESPN JSON)
 
 const record = (c) => c?.records?.find((r) => r.type === "total")?.summary ?? c?.records?.[0]?.summary ?? "";
-const fighter = (c) => ({
-  name: c?.athlete?.displayName ?? c?.athlete?.fullName ?? "?",
-  record: record(c),
-  country: c?.athlete?.flag?.alt ?? "",
-});
+const ESPN_HEADSHOT = (id) => `https://a.espncdn.com/i/headshots/mma/players/full/${id}.png`;
+const fighter = (c) => {
+  const id = /^\d+$/.test(String(c?.athlete?.id ?? c?.id ?? "")) ? String(c?.athlete?.id ?? c?.id) : "";
+  return {
+    name: c?.athlete?.displayName ?? c?.athlete?.fullName ?? "?",
+    record: record(c),
+    country: c?.athlete?.flag?.alt ?? "",
+    photo: c?.athlete?.headshot?.href ?? (id ? ESPN_HEADSHOT(id) : ""),
+  };
+};
 
 /** ESPN scoreboard JSON -> events, each with bouts ordered from the main event down. */
 export function parseUfc(json) {
@@ -191,7 +220,8 @@ export function tashkentHint(place) {
 
 // ---------------------------------------------------------------- Message
 
-const vs = (b) => `${b.a.name}${b.a.record ? ` (${b.a.record})` : ""} — ${b.b.name}${b.b.record ? ` (${b.b.record})` : ""}`;
+const side = (f) => `${f.country && flagOf(f.country) ? `${flagOf(f.country)} ` : ""}${f.name}${f.record ? ` (${f.record})` : ""}`;
+const vs = (b) => `${side(b.a)} 🆚 ${side(b.b)}`;
 
 function boxingTitleRu(b) {
   if (!b.title) return "";
@@ -251,7 +281,7 @@ export function pickEvents({ ufc = [], calendar = [], boxing = [] }, now, { soon
   const keys = new Set(shown.map(keyOf));
   const later = future.filter((e) => !keys.has(keyOf(e))).map((e) => ({
     at: eventAt(e),
-    text: e.sport === "ufc" ? e.name : `Бокс, ${e.place}: ${e.bouts[0].a.name} — ${e.bouts[0].b.name}${e.bouts[0].title ? " 🏆" : ""}`,
+    text: e.sport === "ufc" ? e.name : `Бокс, ${e.place}: ${e.bouts[0].a.name} 🆚 ${e.bouts[0].b.name}${e.bouts[0].title ? " 🏆" : ""}`,
   }));
   for (const c of calendar) { // UFC events the scoreboard does not carry yet
     if (keys.has(`ufc:${c.name}`) || later.some((l) => l.text === c.name)) continue;
@@ -344,7 +374,8 @@ export function boxingFromJson(json, now, { maxDays = 60, maxEvents = 8 } = {}) 
       const title = str(b?.title, 80);
       const rounds = Number(b?.rounds);
       return {
-        a: { name: str(b?.a), record: str(b?.a_record, 12) }, b: { name: str(b?.b), record: str(b?.b_record, 12) },
+        a: { name: str(b?.a), record: str(b?.a_record, 12), country: str(b?.a_country, 40) },
+        b: { name: str(b?.b), record: str(b?.b_record, 12), country: str(b?.b_country, 40) },
         rounds: Number.isInteger(rounds) && rounds > 0 && rounds <= 15 ? rounds : null,
         weight: str(b?.weight, 40),
         title: Boolean(title), orgs: [...new Set((title.match(/\b(WBA|WBC|WBO|IBF|IBO|Ring)\b/g) ?? []).map((o) => o === "Ring" ? "The Ring" : o))],
@@ -367,7 +398,7 @@ export function makeBoxingFinder(claude, model, { maxSearches = 5 } = {}) {
         model,
         max_tokens: 2500,
         system: `Ты собираешь расписание профессионального бокса. Найди в интернете (не больше ${maxSearches} поисков) ближайшие крупные вечера бокса: титульные бои и бои известных боксёров, мужчины и женщины, на ближайшие 45 дней. Бери только то, что прямо написано в найденных источниках (ESPN, The Ring, BoxingScene, DAZN, официальные сайты промоутеров), ничего не придумывай. Если рекорда или числа раундов нет в источнике, оставь пустую строку или 0.
-Верни ТОЛЬКО JSON без пояснений: {"events": [{"date": "YYYY-MM-DD (местная дата вечера)", "place": "город, страна по-английски", "tv": ["DAZN"], "source": "домен источника", "bouts": [{"a": "Имя Фамилия латиницей", "a_record": "50-4-1", "b": "...", "b_record": "...", "weight": "featherweight", "rounds": 12, "title": "WBA, WBO или пусто"}]}]}. Главный бой вечера первым, не больше 3 боёв на вечер и 8 вечеров.`,
+Верни ТОЛЬКО JSON без пояснений: {"events": [{"date": "YYYY-MM-DD (местная дата вечера)", "place": "город, страна по-английски", "tv": ["DAZN"], "source": "домен источника", "bouts": [{"a": "Имя Фамилия латиницей", "a_record": "50-4-1", "a_country": "страна по-английски", "b": "...", "b_record": "...", "b_country": "...", "weight": "featherweight", "rounds": 12, "title": "WBA, WBO или пусто"}]}]}. Главный бой вечера первым, не больше 3 боёв на вечер и 8 вечеров.`,
         tools: [{ type: "web_search_20260209", name: "web_search", max_uses: maxSearches }],
         messages,
       });
@@ -376,6 +407,44 @@ export function makeBoxingFinder(claude, model, { maxSearches = 5 } = {}) {
     }
     return [];
   };
+}
+
+// ---------------------------------------------------------------- Photos and sending
+
+/** Who is on the album: the main and co-main bout of the nearest UFC card, two photos each, left against right. */
+export function fightPhotos(picked, { bouts = 2 } = {}) {
+  const e = picked.detailed.find((x) => x.sport === "ufc" && x.bouts.some((b) => b.a.photo && b.b.photo));
+  if (!e) return null;
+  const pairs = e.bouts.slice(0, bouts).filter((b) => b.a.photo && b.b.photo);
+  return {
+    event: e,
+    pairs,
+    caption: [`🥋 ${e.name}`, ...pairs.map((b, i) => `${i === 0 ? "⭐️" : "•"} ${b.a.name} 🆚 ${b.b.name}`), `🕐 ${whenTashkent(e.mainCard)} по Ташкенту`].join("\n"),
+  };
+}
+
+async function isImage(fetchFn, url) {
+  try {
+    const res = await fetchFn(url, { method: "HEAD", headers: { "user-agent": UA }, signal: AbortSignal.timeout(10_000) });
+    return res.ok && /^image\//.test(res.headers?.get?.("content-type") ?? "");
+  } catch { return false; }
+}
+
+/**
+ * Album with the fighters (only pairs whose both photos answer as images, so Telegram never rejects the album),
+ * then the card text. A failed album never stops the text.
+ */
+export async function sendFightCard(api, chatId, card, extra = {}, fetchFn = fetch) {
+  const photos = fightPhotos(card.picked ?? { detailed: [] });
+  if (photos) {
+    const ok = [];
+    for (const b of photos.pairs) if ((await Promise.all([isImage(fetchFn, b.a.photo), isImage(fetchFn, b.b.photo)])).every(Boolean)) ok.push(b);
+    if (ok.length) {
+      const media = ok.flatMap((b) => [b.a.photo, b.b.photo]).map((url, i) => ({ type: "photo", media: url, ...(i === 0 ? { caption: fightPhotos({ detailed: [{ ...photos.event, bouts: ok }] }).caption } : {}) }));
+      await api.sendMediaGroup(chatId, media).catch((e) => console.error("fights photos:", e?.message ?? e));
+    }
+  }
+  return api.sendMessage(chatId, card.text, { link_preview_options: { is_disabled: true }, ...extra });
 }
 
 /** JSON object out of a model's text answer, or null. */
@@ -400,7 +469,7 @@ export function makeWriter(claude, model, { maxSearches = 4 } = {}) {
         max_tokens: 1500,
         system: `Ты пишешь утреннюю сводку боёв для фаната UFC и бокса из Ташкента. По-русски, живо, как друг-фанат, без канцелярита и без выдуманных фактов.
 Если нужно, коротко поищи в интернете про главные бои: рекорды боксёров, серии побед, что на кону, громкие истории. Не больше ${maxSearches} поисков.
-Верни ТОЛЬКО JSON без пояснений: {"intro": "одна фраза-затравка про главное событие ближайших дней", "notes": {"<id события из фактов>": "1-2 предложения: почему стоит смотреть; для бокса впиши рекорды главных боксёров, если нашёл"}}.
+Верни ТОЛЬКО JSON без пояснений: {"intro": "одна фраза-затравка про главное событие ближайших дней", "notes": {"<id события из фактов>": "2-3 предложения: интрига главного боя (серии побед, нокауты, реванш, что на кону, кто фаворит по мнению экспертов), чем цепляет со-главный; для бокса впиши рекорды главных боксёров, если нашёл"}}.
 Не повторяй дату, время, место и список боёв: их бот уже выводит сам. Если про событие нечего сказать по делу, не включай его в notes.`,
         tools: [{ type: "web_search_20260209", name: "web_search", max_uses: maxSearches }],
         messages,
