@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   parseUfc, parseUfcCalendar, parseBoxing, parseBout, pickEvents, formatCard, buildFightCard, makeWriter,
-  weightRu, roundsRu, daysUntil, boxingFromJson, makeBoxingFinder, flagOf, fightPhotos, sendFightCard, countdown, whenTashkent, tashkentHint, extractJson, htmlToLines, UFC_URL, BOXING_URL,
+  weightRu, roundsRu, daysUntil, boxingFromJson, makeBoxingFinder, flagOf, fightPhotos, sendFightCard, makeClaudeCli, makeSubscriptionWriter, countdown, whenTashkent, tashkentHint, extractJson, htmlToLines, UFC_URL, BOXING_URL,
 } from "./fights.mjs";
 
 const NOW = Date.parse("2026-12-26T04:00:00Z"); // 09:00 in Tashkent, the morning the card goes out
@@ -340,4 +340,45 @@ test("sendFightCard: a pair with a dead photo is left out; no photos at all send
   api3.sendMessage = async (chat, text) => { api3.calls.push(text); };
   await sendFightCard(api3, 42, card, {}, imgFetch());
   assert.equal(api3.calls.length, 1, "a rejected album never stops the text");
+});
+
+test("extractJson: fenced block, prose with stray braces around the object", () => {
+  assert.deepEqual(extractJson('Вот:\n```json\n{"events": []}\n```'), { events: [] });
+  assert.deepEqual(extractJson('Нашёл {мало} данных: {"intro":"x","notes":{}} — готово {ок}'), { intro: "x", notes: {} });
+});
+
+test("Claude Code CLI: no API key in its environment, web search only, JSON result read; errors and limits throw", async () => {
+  process.env.ANTHROPIC_API_KEY = "sk-test-should-not-pass";
+  let seen;
+  const ok = makeClaudeCli({ bin: "/x/claude", model: "sonnet", run: async (bin, args, opts) => { seen = { bin, args, opts }; return { stdout: JSON.stringify({ type: "result", subtype: "success", is_error: false, result: '{"intro":"Огонь"}' }) }; } });
+  assert.equal(await ok("SYS", "Q"), '{"intro":"Огонь"}');
+  assert.equal(seen.bin, "/x/claude");
+  assert.equal(seen.opts.env.ANTHROPIC_API_KEY, undefined);
+  assert.deepEqual(seen.args.slice(0, 2), ["-p", "Q"]);
+  assert.equal(seen.args[seen.args.indexOf("--allowedTools") + 1], "WebSearch");
+  assert.equal(seen.args[seen.args.indexOf("--append-system-prompt") + 1], "SYS");
+  delete process.env.ANTHROPIC_API_KEY;
+  const limit = makeClaudeCli({ run: async () => ({ stdout: JSON.stringify({ type: "result", subtype: "success", is_error: true, result: "Claude usage limit reached" }) }) });
+  await assert.rejects(limit("s", "q"), /usage limit/);
+  const broken = makeClaudeCli({ run: async () => { throw new Error("ENOENT"); } });
+  await assert.rejects(broken("s", "q"), /ENOENT/);
+});
+
+test("subscription writer: comments and boxing come from the CLI; a limit leaves UFC and says boxing is missing", async () => {
+  const run = async (bin, args) => {
+    const prompt = args[1];
+    const result = prompt.startsWith("Сегодня") ? "```json\n" + JSON.stringify(FOUND) + "\n```" : '{"intro":"Январь горячий","notes":{}}';
+    return { stdout: JSON.stringify({ subtype: "success", is_error: false, result }) };
+  };
+  const writer = makeWriter(makeClaudeCli({ run }), null);
+  const fetchFn = fakeFetch([[UFC_URL, UFC_JSON], [BOXING_URL, WAF_PAGE]]);
+  const { text, errors } = await buildFightCard({ fetchFn, now: NOW, writer });
+  assert.deepEqual(errors, []);
+  assert.match(text, /Январь горячий/);
+  assert.match(text, /Amanda Serrano/);
+  const limited = makeWriter(makeClaudeCli({ run: async () => ({ stdout: JSON.stringify({ is_error: true, result: "usage limit" }) }) }), null);
+  const card = await buildFightCard({ fetchFn, now: NOW, writer: limited });
+  assert.match(card.text, /Yair Rodriguez/);
+  assert.match(card.text, /Бокс сегодня не нашёлся/);
+  assert.equal(typeof makeSubscriptionWriter().findBoxing, "function");
 });

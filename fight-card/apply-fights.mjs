@@ -19,9 +19,10 @@ function step(name, marker, anchor, text, where = "after") {
 }
 
 const SEND_FIGHTS = `// Daily fight card: upcoming UFC and big boxing, fighters' photos, and a lively line from Claude. Facts are printed by code.
+// Claude works through Claude Code on the owner's subscription, never through the API key.
 async function sendFights() {
   const card = await buildFightCard({
-    writer: makeWriter(claude, FAST_MODEL),
+    writer: makeSubscriptionWriter(),
     nowText: typeof nowText === "function" ? nowText() : \`Сейчас \${new Date().toLocaleString("ru-RU")}\`,
   });
   if (card.errors.length) console.error("fights:", card.errors.join("; "));
@@ -30,16 +31,17 @@ async function sendFights() {
 
 `;
 
-// 1. import (version 1 imported only buildFightCard and makeWriter)
-src = src.replace('import { buildFightCard, makeWriter } from "./fights.mjs";', 'import { buildFightCard, makeWriter, sendFightCard } from "./fights.mjs";');
-step("import", 'from "./fights.mjs"', /^import .* from "\.\/logic\.mjs";\n/m, 'import { buildFightCard, makeWriter, sendFightCard } from "./fights.mjs";\n');
+// 1. import: whatever an earlier version imported, it becomes the current list
+const IMPORT = 'import { buildFightCard, makeSubscriptionWriter, sendFightCard } from "./fights.mjs";';
+src = src.replace(/^import \{[^}]*\} from "\.\/fights\.mjs";$/m, IMPORT);
+step("import", 'from "./fights.mjs"', /^import .* from "\.\/logic\.mjs";\n/m, IMPORT + "\n");
 // 2. the hour, next to the morning brief hour
 step("hour", "const FIGHTS_HOUR", /^const MORNING_HOUR = .*\n/m, "const FIGHTS_HOUR = Number(process.env.FIGHTS_HOUR ?? 9); // daily UFC and boxing card\n");
-// 3. the sender: version 1 sent text only, so it is replaced by the one with photos
-if (!src.includes("sendFightCard(bot.api")) {
-  const old = src.match(/^\/\/ Daily fight card:.*\nasync function sendFights\(\) \{[\s\S]*?\n\}\n\n/m);
-  if (old) { src = src.replace(old[0], SEND_FIGHTS); done.push("sender with photos"); }
-  else step("sender with photos", "async function sendFights()", /^async function onceADay\(/m, SEND_FIGHTS, "before");
+// 3. the sender: earlier versions sent text only, or paid Claude from the API key; both are replaced
+if (!src.includes("writer: makeSubscriptionWriter()")) {
+  const old = src.match(/^\/\/ Daily fight card:.*\n(?:\/\/.*\n)*async function sendFights\(\) \{[\s\S]*?\n\}\n\n/m);
+  if (old) { src = src.replace(old[0], SEND_FIGHTS); done.push("sender on the subscription"); }
+  else step("sender on the subscription", "async function sendFights()", /^async function onceADay\(/m, SEND_FIGHTS, "before");
 }
 // 4. the daily slot, right after the morning brief slot
 step("daily slot", '"fights_day"', /^\s*await onceADay\("morning_day", MORNING_HOUR, morningBrief\);\n/m, '  await onceADay("fights_day", FIGHTS_HOUR, sendFights);\n');
