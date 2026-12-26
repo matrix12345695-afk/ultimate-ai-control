@@ -1,7 +1,8 @@
 // Daily fight card: upcoming UFC and big boxing events, written for the owner in Russian.
 // Facts come from free sources and are formatted by code; Claude only adds a lively line on top.
 //   UFC:    ESPN public scoreboard API (JSON: bouts, records, weight classes, exact times, venue, broadcast).
-//   Boxing: ESPN boxing schedule page (date, city, TV, bouts, titles; no start times or records).
+//   Boxing: ESPN boxing schedule page when it answers; it often shows servers a bot check instead,
+//           so the fallback is Claude with web search, which returns the same fields as JSON (checked by code).
 
 export const TZ = "Asia/Tashkent";
 export const UFC_URL = "https://site.api.espn.com/apis/site/v2/sports/mma/ufc/scoreboard";
@@ -226,6 +227,7 @@ export function formatBoxing(e, now, top = 3) {
     lines.push(`${i === 0 ? "⭐️" : "•"} ${tag ? `${tag}: ` : ""}${vs(b)} — ${meta}${b.title ? ` ${boxingTitleRu(b)}` : ""}`);
   });
   if (e.tv.length) lines.push(`📺 ${e.tv.join(", ")}`);
+  if (e.source) lines.push(`🔎 по данным ${e.source}`);
   return lines.join("\n");
 }
 
@@ -268,7 +270,7 @@ export function factsForWriter(picked, now) {
 }
 
 /** The whole message. `extra` comes from the writer: { intro, notes: { [eventId]: "почему интересно" } }. */
-export function formatCard(picked, now, extra = {}) {
+export function formatCard(picked, now, extra = {}, { boxingFromSearch = false } = {}) {
   const parts = [`🥊 Бои на горизонте · ${dayLabel(now)}`];
   if (extra.intro) parts.push(extra.intro.trim());
   if (!picked.detailed.length) parts.push("В ближайшие недели крупных боёв UFC и бокса в расписании нет.");
@@ -281,7 +283,9 @@ export function formatCard(picked, now, extra = {}) {
   if (picked.later.length) {
     parts.push(`📅 Дальше в календаре:\n${picked.later.map((l) => `• ${dayLabel(l.at)} — ${l.text}`).join("\n")}`);
   }
-  parts.push("Время UFC по Ташкенту из расписания ESPN; у бокса указана местная дата.");
+  parts.push(boxingFromSearch
+    ? "Время UFC по Ташкенту из расписания ESPN. Бокс найден поиском по спортивным сайтам, у него местная дата."
+    : "Время UFC по Ташкенту из расписания ESPN; у бокса указана местная дата.");
   return parts.join("\n\n");
 }
 
@@ -295,7 +299,7 @@ async function getText(fetchFn, url) {
 const ymd = (ms) => new Date(ms).toISOString().slice(0, 10).replace(/-/g, "");
 
 /** Load both sources; one failing does not stop the other. */
-export async function loadFights(fetchFn, now) {
+export async function loadFights(fetchFn, now, boxingFinder = null, nowText = "") {
   const out = { ufc: [], calendar: [], boxing: [], errors: [] };
   try {
     const json = JSON.parse(await getText(fetchFn, `${UFC_URL}?dates=${ymd(now - DAY)}-${ymd(now + 45 * DAY)}&limit=50`));
@@ -309,9 +313,69 @@ export async function loadFights(fetchFn, now) {
   } catch (e) { out.errors.push(`UFC: ${e.message}`); }
   try {
     out.boxing = parseBoxing(await getText(fetchFn, BOXING_URL), now);
-    if (!out.boxing.length) out.errors.push("бокс: на странице расписания не нашлось боёв (возможно, изменилась вёрстка)");
+    if (!out.boxing.length) out.errors.push("бокс: страница ESPN не отдала расписание");
   } catch (e) { out.errors.push(`бокс: ${e.message}`); }
+  if (!out.boxing.length && boxingFinder) {
+    try {
+      out.boxing = await boxingFinder(now, nowText);
+      if (out.boxing.length) {
+        out.boxingFromSearch = true;
+        out.errors = out.errors.filter((e) => !e.startsWith("бокс:"));
+      } else out.errors.push("бокс: поиск не нашёл ближайших боёв");
+    } catch (e) { out.errors.push(`бокс, поиск: ${e?.message ?? e}`); }
+  }
   return out;
+}
+
+/**
+ * Turn the finder's JSON into boxing events, the same shape parseBoxing gives. Anything malformed, in the past
+ * or too far ahead is dropped, so a confused answer cannot put junk into the card.
+ */
+export function boxingFromJson(json, now, { maxDays = 60, maxEvents = 8 } = {}) {
+  const str = (v, n = 80) => (typeof v === "string" ? v.trim().slice(0, n) : "");
+  const out = [];
+  for (const ev of Array.isArray(json?.events) ? json.events : []) {
+    const m = str(ev?.date, 10).match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!m) continue;
+    const date = Date.UTC(+m[1], +m[2] - 1, +m[3], 12);
+    const n = daysUntil(date, now);
+    if (!Number.isFinite(date) || n < 0 || n > maxDays) continue;
+    const bouts = (Array.isArray(ev.bouts) ? ev.bouts : []).map((b) => {
+      const title = str(b?.title, 80);
+      const rounds = Number(b?.rounds);
+      return {
+        a: { name: str(b?.a), record: str(b?.a_record, 12) }, b: { name: str(b?.b), record: str(b?.b_record, 12) },
+        rounds: Number.isInteger(rounds) && rounds > 0 && rounds <= 15 ? rounds : null,
+        weight: str(b?.weight, 40),
+        title: Boolean(title), orgs: [...new Set((title.match(/\b(WBA|WBC|WBO|IBF|IBO|Ring)\b/g) ?? []).map((o) => o === "Ring" ? "The Ring" : o))],
+        interim: /interim|временн/i.test(title), vacant: /vacant|вакант/i.test(title),
+      };
+    }).filter((b) => b.a.name && b.b.name).slice(0, 3);
+    if (!bouts.length) continue;
+    out.push({ sport: "boxing", date, place: str(ev.place) || "место уточняется", tv: (Array.isArray(ev.tv) ? ev.tv : []).map((t) => str(t, 30)).filter(Boolean).slice(0, 3), bouts, source: str(ev.source, 60) });
+  }
+  out.sort((x, y) => x.date - y.date);
+  return out.slice(0, maxEvents);
+}
+
+/** Claude with web search finds the upcoming big boxing cards and returns them as JSON. */
+export function makeBoxingFinder(claude, model, { maxSearches = 5 } = {}) {
+  return async (now, nowText = "") => {
+    const messages = [{ role: "user", content: `Сегодня ${new Date(now).toISOString().slice(0, 10)}. ${nowText}\nНайди ближайшие крупные боксёрские вечера на 45 дней вперёд.` }];
+    for (let i = 0; i < 4; i++) {
+      const res = await claude.messages.create({
+        model,
+        max_tokens: 2500,
+        system: `Ты собираешь расписание профессионального бокса. Найди в интернете (не больше ${maxSearches} поисков) ближайшие крупные вечера бокса: титульные бои и бои известных боксёров, мужчины и женщины, на ближайшие 45 дней. Бери только то, что прямо написано в найденных источниках (ESPN, The Ring, BoxingScene, DAZN, официальные сайты промоутеров), ничего не придумывай. Если рекорда или числа раундов нет в источнике, оставь пустую строку или 0.
+Верни ТОЛЬКО JSON без пояснений: {"events": [{"date": "YYYY-MM-DD (местная дата вечера)", "place": "город, страна по-английски", "tv": ["DAZN"], "source": "домен источника", "bouts": [{"a": "Имя Фамилия латиницей", "a_record": "50-4-1", "b": "...", "b_record": "...", "weight": "featherweight", "rounds": 12, "title": "WBA, WBO или пусто"}]}]}. Главный бой вечера первым, не больше 3 боёв на вечер и 8 вечеров.`,
+        tools: [{ type: "web_search_20260209", name: "web_search", max_uses: maxSearches }],
+        messages,
+      });
+      if (res.stop_reason === "pause_turn") { messages.push({ role: "assistant", content: res.content }); continue; }
+      return boxingFromJson(extractJson(res.content.filter((b) => b.type === "text").map((b) => b.text).join("")), now);
+    }
+    return [];
+  };
 }
 
 /** JSON object out of a model's text answer, or null. */
@@ -327,7 +391,7 @@ export function extractJson(text) {
  * (stakes, streaks, the boxers' records). Facts printed by code are never rewritten.
  */
 export function makeWriter(claude, model, { maxSearches = 4 } = {}) {
-  return async (facts, nowText) => {
+  const writer = async (facts, nowText) => {
     if (!facts.length) return {};
     const messages = [{ role: "user", content: `Факты о ближайших боях (JSON):\n${JSON.stringify(facts)}\n\n${nowText}` }];
     for (let i = 0; i < 4; i++) {
@@ -350,17 +414,19 @@ export function makeWriter(claude, model, { maxSearches = 4 } = {}) {
     }
     return {};
   };
+  writer.findBoxing = makeBoxingFinder(claude, model); // the bot passes only the writer, so the boxing fallback rides along
+  return writer;
 }
 
 /** Everything together: load, pick, ask the writer (optional, never blocks), format. */
-export async function buildFightCard({ fetchFn = fetch, now = Date.now(), writer = null, nowText = "" } = {}) {
-  const data = await loadFights(fetchFn, now);
+export async function buildFightCard({ fetchFn = fetch, now = Date.now(), writer = null, nowText = "", boxingFinder = writer?.findBoxing ?? null } = {}) {
+  const data = await loadFights(fetchFn, now, boxingFinder, nowText);
   const picked = pickEvents(data, now);
   let extra = {};
   if (writer && picked.detailed.length) {
     extra = await writer(factsForWriter(picked, now), nowText).catch((e) => { console.error("fights writer:", e?.message ?? e); return {}; });
   }
-  let text = formatCard(picked, now, extra);
+  let text = formatCard(picked, now, extra, { boxingFromSearch: data.boxingFromSearch });
   if (data.errors.length && !data.ufc.length && !data.boxing.length) {
     text = `🥊 Сегодня не смог загрузить расписание боёв (${data.errors.join("; ")}). Попробую завтра, а сейчас можно нажать /fights ещё раз.`;
   }

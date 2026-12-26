@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   parseUfc, parseUfcCalendar, parseBoxing, parseBout, pickEvents, formatCard, buildFightCard, makeWriter,
-  weightRu, roundsRu, daysUntil, countdown, whenTashkent, tashkentHint, extractJson, htmlToLines, UFC_URL, BOXING_URL,
+  weightRu, roundsRu, daysUntil, boxingFromJson, makeBoxingFinder, countdown, whenTashkent, tashkentHint, extractJson, htmlToLines, UFC_URL, BOXING_URL,
 } from "./fights.mjs";
 
 const NOW = Date.parse("2026-12-26T04:00:00Z"); // 09:00 in Tashkent, the morning the card goes out
@@ -181,7 +181,7 @@ test("buildFightCard: both sources, writer failures never block the card", async
   const { text, errors } = await buildFightCard({ fetchFn, now: NOW, writer: async () => { throw new Error("no credit"); } });
   assert.deepEqual(errors, []);
   const changed = await buildFightCard({ fetchFn: fakeFetch([[UFC_URL, UFC_JSON], [BOXING_URL, "<p>new layout</p>"]]), now: NOW });
-  assert.match(changed.errors[0], /не нашлось боёв/);
+  assert.match(changed.errors[0], /не отдала расписание/);
   assert.match(changed.text, /Yair Rodriguez/);
   assert.match(text, /Yair Rodriguez/);
   assert.match(text, /Amanda Serrano/);
@@ -224,4 +224,65 @@ test("writer: keeps only notes for known events, survives a pause and junk", asy
   const junk = { messages: { create: async () => ({ stop_reason: "end_turn", content: [{ type: "text", text: "не знаю" }] }) } };
   assert.deepEqual(await makeWriter(junk, "m")([{ id: "x" }], ""), {});
   assert.deepEqual(await makeWriter(junk, "m")([], ""), {});
+});
+
+const WAF_PAGE = `<!DOCTYPE html><html><head><script>window.awsWafCookieDomainList = [];</script><script src="https://x.token.awswaf.com/challenge.js"></script></head><body><div id="challenge-container"></div></body></html>`;
+const FOUND = { events: [
+  { date: "2027-01-09", place: "San Juan, Puerto Rico", tv: ["DAZN"], source: "boxingscene.com", bouts: [
+    { a: "Amanda Serrano", a_record: "50-4-1", b: "Skye Falzon", b_record: "12-2", weight: "featherweight", rounds: 12, title: "WBA, WBO" },
+    { a: "Oscar Collazo", a_record: "", b: "Joey Canoy", b_record: "", weight: "strawweight", rounds: 12, title: "WBA" },
+  ] },
+  { date: "2026-12-01", place: "Old", bouts: [{ a: "X", b: "Y" }] },
+  { date: "not a date", place: "Bad", bouts: [{ a: "X", b: "Y" }] },
+  { date: "2027-06-01", place: "Too far", bouts: [{ a: "X", b: "Y" }] },
+  { date: "2027-01-30", place: "Manchester, England", bouts: [{ a: "Daniel Dubois", b: "" }] },
+  { date: "2027-01-30", place: "Manchester, England", bouts: [{ a: "Daniel Dubois", a_record: "22-3", b: "Joseph Parker", b_record: "36-3", rounds: 99, title: "WBO interim" }] },
+] };
+
+test("boxing from search: bad dates, past, far and empty bouts are dropped; records and titles kept", () => {
+  const ev = boxingFromJson(FOUND, NOW);
+  assert.deepEqual(ev.map((e) => e.place), ["San Juan, Puerto Rico", "Manchester, England"]);
+  assert.equal(ev[0].bouts[0].a.record, "50-4-1");
+  assert.deepEqual(ev[0].bouts[0].orgs, ["WBA", "WBO"]);
+  assert.equal(ev[0].source, "boxingscene.com");
+  assert.equal(ev[1].bouts[0].rounds, null, "an impossible round count is dropped");
+  assert.equal(ev[1].bouts[0].interim, true);
+  assert.deepEqual(boxingFromJson(null, NOW), []);
+  assert.deepEqual(boxingFromJson({ events: "x" }, NOW), []);
+});
+
+test("buildFightCard: ESPN's bot check on the boxing page falls back to the search finder", async () => {
+  const fetchFn = fakeFetch([[UFC_URL, UFC_JSON], [BOXING_URL, WAF_PAGE]]);
+  const { text, errors } = await buildFightCard({ fetchFn, now: NOW, boxingFinder: async () => boxingFromJson(FOUND, NOW) });
+  assert.deepEqual(errors, []);
+  assert.match(text, /Amanda Serrano \(50-4-1\) — Skye Falzon \(12-2\) — полулёгкий вес, 12 раундов 🏆 титул WBA, WBO/);
+  assert.match(text, /🔎 по данным boxingscene\.com/);
+  assert.match(text, /Бокс найден поиском/);
+  assert.match(text, /Yair Rodriguez/);
+});
+
+test("buildFightCard: a failing or empty finder leaves UFC and says why", async () => {
+  const fetchFn = fakeFetch([[UFC_URL, UFC_JSON], [BOXING_URL, WAF_PAGE]]);
+  const broke = await buildFightCard({ fetchFn, now: NOW, boxingFinder: async () => { throw new Error("no credit"); } });
+  assert.match(broke.text, /Yair Rodriguez/);
+  assert.ok(broke.errors.some((e) => /поиск: no credit/.test(e)));
+  const empty = await buildFightCard({ fetchFn, now: NOW, boxingFinder: async () => [] });
+  assert.ok(empty.errors.some((e) => /поиск не нашёл/.test(e)));
+  assert.doesNotMatch(empty.text, /Бокс найден поиском/);
+});
+
+test("the writer from the bot carries the boxing finder, which reads Claude's JSON", async () => {
+  const replies = [
+    { stop_reason: "pause_turn", content: [{ type: "server_tool_use" }] },
+    { stop_reason: "end_turn", content: [{ type: "text", text: "Нашёл: " + JSON.stringify(FOUND) }] },
+  ];
+  const seen = [];
+  const claude = { messages: { create: async (req) => { seen.push(req); return replies.shift(); } } };
+  const w = makeWriter(claude, "m");
+  assert.equal(typeof w.findBoxing, "function");
+  const ev = await w.findBoxing(NOW, "");
+  assert.equal(ev.length, 2);
+  assert.equal(seen[0].tools[0].max_uses, 5);
+  const junk = { messages: { create: async () => ({ stop_reason: "end_turn", content: [{ type: "text", text: "нет данных" }] }) } };
+  assert.deepEqual(await makeBoxingFinder(junk, "m")(NOW, ""), []);
 });
